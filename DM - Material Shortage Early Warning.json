@@ -1,0 +1,310 @@
+{
+  "name": "DM - Material Shortage Early Warning",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      },
+      "id": "6ec73ce4-f083-4633-8268-42247478ac20",
+      "name": "Every 15 min (shift hours)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        2592,
+        128
+      ]
+    },
+    {
+      "parameters": {
+        "url": "=https://api.eu20.dmc.cloud.sap/order/v1/orders/list",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "oAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "plant",
+              "value": "=D100"
+            },
+            {
+              "name": "plannedStartDate",
+              "value": "2026-09-01T09:53:03.000Z"
+            },
+            {
+              "name": "plannedCompletionDate",
+              "value": "2026-11-01T09:53:03.000Z"
+            },
+            {
+              "name": "material",
+              "value": "S18181234"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "3f4a77be-66f6-4142-b5e9-7740c1634fb1",
+      "name": "Get Open Orders",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2784,
+        128
+      ],
+      "credentials": {
+        "oAuth2Api": {
+          "id": "crmBHmSd7DOEw1yp",
+          "name": "ICDI20"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Expand the orders response into one item per RELEASED order.\n// SAP DM returns the list under `content`; a released order is flagged by releaseStatus.\nconst resp = $input.first() ? $input.first().json : {};\nconst orders = Array.isArray(resp.content) ? resp.content\n             : Array.isArray(resp.orders)  ? resp.orders\n             : [];\nreturn orders\n  .filter(o => (o.releaseStatus || '').toUpperCase() === 'RELEASED')\n  .map(o => ({\n    json: {\n      order: o.order,\n      material: (o.material && typeof o.material === 'object') ? o.material.material : o.material,\n      materialVersion: (o.material && typeof o.material === 'object') ? o.material.version : (o.materialVersion || ''),\n      releaseStatus: o.releaseStatus,\n      executionStatus: o.executionStatus,\n      orderType: o.orderType\n    },\n    pairedItem: { item: 0 }\n  }));\n"
+      },
+      "id": "05cb05ae-59fa-4866-8636-b207ef71d02a",
+      "name": "Split Orders",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2992,
+        128
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.eu20.dmc.cloud.sap/staging/v2/staging/stagingRequests/query",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "oAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ plant: $('Get Open Orders').first().json.content[0].plant, orders: [$json.order] }) }}\n",
+        "options": {}
+      },
+      "id": "307d2b7f-055f-4ccd-b4ee-73cd49565a5e",
+      "name": "Get Staging List",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3216,
+        128
+      ],
+      "credentials": {
+        "oAuth2Api": {
+          "id": "crmBHmSd7DOEw1yp",
+          "name": "ICDI20"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Flatten all staging-request responses; keep only lines that still need material.\n// SAP DM staging v2 returns items under content[] with stagingQuantity / receivedQuantity.\nconst out = [];\nconst all = $input.all();\nfor (let j = 0; j < all.length; j++) {\n  const resp = all[j].json || {};\n  const items = Array.isArray(resp.content) ? resp.content\n              : Array.isArray(resp.stagingItems) ? resp.stagingItems : [];\n  for (const s of items) {\n    const requested = Number(s.stagingQuantity || 0);\n    const received = Number(s.receivedQuantity || 0);\n    const shortfall = Math.round((requested - received) * 1000) / 1000;\n    if (shortfall > 0) {\n      out.push({ json: {\n        order: s.order || '',\n        operation: s.operation || '',\n        material: s.material,\n        materialVersion: s.materialVersion || '',\n        stagingQuantity: requested,\n        receivedQuantity: received,\n        shortfall,\n        unitOfMeasure: s.stagingUom || '',\n        productionSupplyArea: s.productionSupplyArea || '',\n        status: s.status || '',\n        stagingRequestNumber: s.stagingRequestNumber || ''\n      }, pairedItem: { item: j } });\n    }\n  }\n}\nreturn out;"
+      },
+      "id": "90fb3ebc-957e-4bfd-82a7-2b06eb7e9480",
+      "name": "Compute Shortfall",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2592,
+        272
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.eu20.dmc.cloud.sap/inventory/v2/inventories/query",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "oAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ plant: $('Get Open Orders').first().json.content[0].plant, material: $json.material }) }}\n",
+        "options": {}
+      },
+      "id": "c2c5f836-4f6b-4e4e-bbf5-341a0c5a8346",
+      "name": "Get Inventory",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2816,
+        272
+      ],
+      "credentials": {
+        "oAuth2Api": {
+          "id": "crmBHmSd7DOEw1yp",
+          "name": "ICDI20"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Runs once per shortfall line (Mode = Run Once for Each Item).\n// SAP DM inventory v2 returns items under content[]; on-hand qty is quantityOnHand.value.\nconst ctx = $('Compute Shortfall').item.json;\nconst stageable = ['UNRESTRICTED']; // stock states that can be staged to the line\nconst resp = $json || {};\nconst inv = Array.isArray(resp.content) ? resp.content\n          : Array.isArray(resp.inventories) ? resp.inventories : [];\nconst availableInStock = inv\n  .filter(i => stageable.includes(i.status))\n  .reduce((sum, i) => sum + Number((i.quantityOnHand && i.quantityOnHand.value) || i.availableQuantity || 0), 0);\nconst canStage = availableInStock >= ctx.shortfall;\nreturn { json: {\n  ...ctx,\n  availableInStock,\n  classification: canStage ? 'STAGE_NOW' : 'TRUE_SHORTAGE',\n  procurementGap: canStage ? 0 : Math.round((ctx.shortfall - availableInStock) * 1000) / 1000\n} };"
+      },
+      "id": "9eeab417-e5c2-495c-8d71-25ac1ea77928",
+      "name": "Classify",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3024,
+        272
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build ONE rich alert: HTML for Teams chat + plain-text fallback. Returns [] when nothing is short.\nconst rows = $input.all().map(i => i.json);\nif (rows.length === 0) return [];\nconst plant = $('Get Open Orders').first().json.content[0].plant;\n\nconst ts = (typeof $now !== 'undefined' && $now.toFormat)\n  ? $now.toFormat('yyyy-LL-dd HH:mm')\n  : new Date().toISOString().slice(0, 16).replace('T', ' ');\nconst esc = (v) => String(v == null ? '' : v)\n  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\n\nconst trueShort = rows.filter(r => r.classification === 'TRUE_SHORTAGE');\nconst stageNow  = rows.filter(r => r.classification === 'STAGE_NOW');\nconst ordered = [...trueShort, ...stageNow];\n\nconst cell = (c, extra) => '<td style=\"padding:6px 10px;border:1px solid #e1dfdd;' + (extra || '') + '\">' + c + '</td>';\nconst rowHtml = ordered.map(r => {\n  const isShort = r.classification === 'TRUE_SHORTAGE';\n  const status = isShort\n    ? '<span style=\"color:#a4262c;font-weight:bold;\">&#9940; SHORTAGE</span>'\n    : '<span style=\"color:#8a6d00;font-weight:bold;\">&#9888; STAGE</span>';\n  const action = isShort ? ('Procure ' + esc(r.procurementGap) + ' ' + esc(r.unitOfMeasure)) : 'Move to line';\n  return '<tr>' + cell(status) + cell(esc(r.order)) + cell(esc(r.operation))\n    + cell('<strong>' + esc(r.material) + '</strong>')\n    + cell(esc(r.shortfall) + ' ' + esc(r.unitOfMeasure), 'text-align:right;')\n    + cell(esc(r.availableInStock), 'text-align:right;')\n    + cell(action) + '</tr>';\n}).join('');\n\nconst th = (t, extra) => '<th style=\"padding:6px 10px;border:1px solid #e1dfdd;text-align:' + (extra || 'left') + ';\">' + t + '</th>';\nconst html =\n  '<div style=\"font-family:Segoe UI,Arial,sans-serif;\">' +\n  '<h2 style=\"margin:0 0 4px 0;color:#201f1e;\">&#127981; Material Shortage Early Warning</h2>' +\n  '<p style=\"margin:0 0 10px 0;color:#605e5c;\">Plant <strong>' + esc(plant) + '</strong> &middot; ' + esc(ts) + '</p>' +\n  '<p style=\"margin:0 0 12px 0;\">' +\n    '<span style=\"background-color:#fde7e9;color:#a4262c;padding:2px 10px;border-radius:12px;font-weight:bold;\">' + trueShort.length + ' shortage</span>&nbsp;&nbsp;' +\n    '<span style=\"background-color:#fff4ce;color:#8a6d00;padding:2px 10px;border-radius:12px;font-weight:bold;\">' + stageNow.length + ' to stage</span>&nbsp;&nbsp;' +\n    '<span style=\"color:#605e5c;\">' + rows.length + ' line(s) total</span>' +\n  '</p>' +\n  '<table style=\"border-collapse:collapse;border:1px solid #e1dfdd;font-size:13px;\">' +\n    '<thead><tr style=\"background-color:#f3f2f1;color:#201f1e;\">' +\n      th('Status') + th('Order') + th('Op') + th('Material') + th('Short','right') + th('On hand','right') + th('Action') +\n    '</tr></thead><tbody>' + rowHtml + '</tbody>' +\n  '</table>' +\n  '</div>';\n\nconst fmt = (r) => {\n  const tag = r.classification === 'TRUE_SHORTAGE' ? '[SHORTAGE]' : '[STAGE]';\n  const extra = r.classification === 'TRUE_SHORTAGE'\n    ? ` | on hand ${r.availableInStock}, procure ${r.procurementGap}`\n    : ` | on hand ${r.availableInStock} (move to line)`;\n  return `${tag} Order ${r.order} / Op ${r.operation} | ${r.material}: short ${r.shortfall} ${r.unitOfMeasure}${extra}`;\n};\nconst text = [\n  `Material shortage early warning - plant ${plant} (${ts})`,\n  `${trueShort.length} true shortage(s), ${stageNow.length} stageable now.`,\n  '',\n  ...ordered.map(fmt)\n].join('\\n');\n\nreturn [{ json: { html, text, summary: { total: rows.length, trueShortage: trueShort.length, stageNow: stageNow.length }, rows } }];"
+      },
+      "id": "e29de447-626b-47b9-8efe-fe5a57a2b640",
+      "name": "Build Alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3248,
+        272
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "chatMessage",
+        "chatId": {
+          "__rl": true,
+          "value": "19:3beae3a7-7c4d-49b9-a083-729e98c22a1b_c43ba1d5-f52e-44ed-846e-63d846607d5d@unq.gbl.spaces",
+          "mode": "id"
+        },
+        "message": "={{ $json.html }}",
+        "options": {
+          "includeLinkToWorkflow": true
+        }
+      },
+      "type": "n8n-nodes-base.microsoftTeams",
+      "typeVersion": 2,
+      "position": [
+        3472,
+        272
+      ],
+      "id": "64024c89-8208-4bc7-bd36-f25fee2535a8",
+      "name": "Create chat message",
+      "webhookId": "6acf9245-1d0d-44b8-b06f-e26199442e27",
+      "credentials": {
+        "microsoftTeamsOAuth2Api": {
+          "id": "7vHbPbSWe2tLodAD",
+          "name": "Microsoft Teams account 382"
+        }
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Every 15 min (shift hours)": {
+      "main": [
+        [
+          {
+            "node": "Get Open Orders",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Open Orders": {
+      "main": [
+        [
+          {
+            "node": "Split Orders",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Orders": {
+      "main": [
+        [
+          {
+            "node": "Get Staging List",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Staging List": {
+      "main": [
+        [
+          {
+            "node": "Compute Shortfall",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compute Shortfall": {
+      "main": [
+        [
+          {
+            "node": "Get Inventory",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Inventory": {
+      "main": [
+        [
+          {
+            "node": "Classify",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify": {
+      "main": [
+        [
+          {
+            "node": "Build Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Alert": {
+      "main": [
+        [
+          {
+            "node": "Create chat message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "timeSavedMode": "fixed",
+    "callerPolicy": "workflowsFromSameOwner",
+    "availableInMCP": true
+  },
+  "versionId": "5e7bf3a8-aefa-461f-be85-7a377f2e7329",
+  "meta": {
+    "instanceId": "efc8a039a4d6d3d15469cd10003b071786e71f881cac91b0a3ad466ec48db906"
+  },
+  "nodeGroups": [],
+  "id": "npeoWvWejIUKSJgw",
+  "tags": []
+}

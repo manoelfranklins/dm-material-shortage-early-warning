@@ -1,0 +1,6 @@
+.DS_Store
+*.html.bak
+brag-output/
+.playwright-mcp/
+*-blog.md
+*-blog.html
